@@ -1,0 +1,373 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/lib/generated/prisma"
+}
+
+datasource db {
+  provider  = "postgresql"
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum TaskStatus {
+  OPEN          // Baru dibuat, belum ada helper dipilih
+  ASSIGNED      // Helper sudah dipilih, menunggu mulai
+  IN_PROGRESS   // Sedang dikerjakan
+  UNDER_REVIEW  // Submission masuk, requester sedang review
+  REVISION      // Requester minta revisi
+  COMPLETED     // Disetujui, dana dilepas ke helper
+  CANCELLED     // Dibatalkan, dana dikembalikan ke requester
+  DISPUTED      // Dalam sengketa (eskalasi ke admin)
+}
+
+enum ApplicationStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  WITHDRAWN // Helper menarik diri sebelum diproses
+}
+
+enum SubmissionStatus {
+  SUBMITTED
+  REVISION_REQUESTED
+  APPROVED
+}
+
+enum TransactionType {
+  TOPUP          // Isi saldo via Midtrans
+  TASK_HOLD      // Dana ditahan saat task dibuat (requester → escrow)
+  TASK_RELEASE   // Dana dilepas ke helper setelah task selesai
+  SERVICE_FEE    // Platform fee dipotong saat release
+  TASK_REFUND    // Dana dikembalikan ke requester jika dibatalkan
+  WITHDRAWAL     // Penarikan saldo ke rekening bank (future)
+}
+
+enum TransactionStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+enum FileCategory {
+  TASK_ATTACHMENT   // File yang dilampirkan saat buat task
+  SUBMISSION_FILE   // Hasil kerja yang diupload helper
+}
+
+enum MessageStatus {
+  SENT
+  READ
+}
+
+// ============================================================
+// USER & PROFILE
+// ============================================================
+
+model User {
+  id        String   @id @db.Uuid
+  email     String   @unique
+  role      UserRole @default(USER)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  profile   Profile?
+
+  wallet              Wallet?
+  tasksAsRequester    Task[]               @relation("RequesterTasks")
+  tasksAsHelper       Task[]               @relation("HelperTasks")
+  applications        TaskApplication[]
+  submittedFiles      TaskFile[]
+  reviewsGiven        Review[]             @relation("ReviewerReviews")
+  reviewsReceived     Review[]             @relation("RevieweeReviews")
+  sentMessages        Message[]
+  notifications       Notification[]
+
+  @@map("users")
+}
+
+model Profile {
+  id          String   @id @default(uuid()) @db.Uuid
+
+  userId      String   @unique @db.Uuid @map("user_id")
+
+  name        String   @map("name")
+
+  avatarUrl   String?  @map("avatar_url")
+  bio         String?
+  university  String?
+  skills      String[]
+
+  avgRating       Float @default(0) @map("avg_rating")
+  totalReviews    Int   @default(0) @map("total_reviews")
+  tasksCompleted  Int   @default(0) @map("tasks_completed")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("profiles")
+}
+
+// ============================================================
+// WALLET & TRANSAKSI
+// ============================================================
+
+model Wallet {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @unique @db.Uuid @map("user_id")
+
+  // Dua jenis saldo:
+  // availableBalance = bisa dipakai/ditarik
+  // heldBalance      = sedang ditahan di escrow (task sedang berjalan)
+  availableBalance Decimal @default(0) @map("available_balance") @db.Decimal(15, 2)
+  heldBalance      Decimal @default(0) @map("held_balance")      @db.Decimal(15, 2)
+  totalEarned      Decimal @default(0) @map("total_earned")      @db.Decimal(15, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  transactions WalletTransaction[]
+
+  @@map("wallets")
+}
+
+model WalletTransaction {
+  id       String @id @default(uuid()) @db.Uuid
+  walletId String @db.Uuid @map("wallet_id")
+
+  type   TransactionType
+  status TransactionStatus @default(PENDING)
+  amount Decimal           @db.Decimal(15, 2)
+
+  // Opsional: reference ke task terkait (untuk hold/release/refund)
+  taskId String? @db.Uuid @map("task_id")
+
+  // Untuk topup: menyimpan ID order/payment dari Midtrans
+  gatewayOrderId  String? @map("gateway_order_id")
+  gatewayPayload  Json?   @map("gateway_payload") // Simpan raw response Midtrans
+
+  description String?
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  wallet Wallet  @relation(fields: [walletId], references: [id])
+  task   Task?   @relation(fields: [taskId], references: [id])
+
+  @@index([walletId])
+  @@index([taskId])
+  @@index([gatewayOrderId])
+  @@map("wallet_transactions")
+}
+
+// ============================================================
+// TASK
+// ============================================================
+
+model Task {
+  id          String     @id @default(uuid()) @db.Uuid
+  requesterId String     @db.Uuid @map("requester_id")
+  helperId    String?    @db.Uuid @map("helper_id") // Null sampai ada yang dipilih
+
+  title       String
+  description String
+  budget      Decimal    @db.Decimal(15, 2)
+  // Service fee dikunci saat task dibuat agar tidak berubah jika config berubah
+  serviceFee  Decimal    @db.Decimal(15, 2) @map("service_fee")
+  deadline    DateTime
+  status      TaskStatus @default(OPEN)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  requester    User              @relation("RequesterTasks", fields: [requesterId], references: [id])
+  helper       User?             @relation("HelperTasks", fields: [helperId], references: [id])
+  applications TaskApplication[]
+  files        TaskFile[]
+  submissions  Submission[]
+  chat         Chat?
+  review       Review?
+  transactions WalletTransaction[]
+
+  @@index([requesterId])
+  @@index([helperId])
+  @@index([status])
+  @@map("tasks")
+}
+
+// ============================================================
+// FILE (TASK ATTACHMENT & SUBMISSION FILE)
+// ============================================================
+
+// Satu tabel untuk semua file, dibedakan lewat `category`
+// Ini menghindari dua tabel terpisah yang punya kolom sama persis
+model TaskFile {
+  id           String       @id @default(uuid()) @db.Uuid
+  taskId       String       @db.Uuid @map("task_id")
+  uploadedById String       @db.Uuid @map("uploaded_by_id")
+  submissionId String?      @db.Uuid @map("submission_id") // Diisi jika file adalah hasil kerja
+
+  category  FileCategory
+  fileUrl   String  @map("file_url")  // Supabase Storage path
+  fileName  String  @map("file_name")
+  fileSize  Int?    @map("file_size") // Bytes
+  mimeType  String? @map("mime_type")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  task       Task        @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  uploadedBy User        @relation(fields: [uploadedById], references: [id])
+  submission Submission? @relation(fields: [submissionId], references: [id])
+
+  @@index([taskId])
+  @@index([submissionId])
+  @@map("task_files")
+}
+
+// ============================================================
+// APPLICATION & ASSIGNMENT
+// ============================================================
+
+// Satu tabel — status ACCEPTED = sudah jadi "assignment"
+// Tidak perlu tabel assignment terpisah
+model TaskApplication {
+  id       String            @id @default(uuid()) @db.Uuid
+  taskId   String            @db.Uuid @map("task_id")
+  helperId String            @db.Uuid @map("helper_id")
+
+  message       String
+  estimatedDays Int     @map("estimated_days")
+  status        ApplicationStatus @default(PENDING)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  task   Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  helper User @relation(fields: [helperId], references: [id])
+
+  // Chat hanya terbuka untuk aplikasi yang diterima
+  chat Chat?
+
+  // Seorang helper hanya bisa melamar sekali per task
+  @@unique([taskId, helperId])
+  @@index([taskId])
+  @@index([helperId])
+  @@map("task_applications")
+}
+
+// ============================================================
+// SUBMISSION & REVISION
+// ============================================================
+
+model Submission {
+  id       String           @id @default(uuid()) @db.Uuid
+  taskId   String           @db.Uuid @map("task_id")
+  helperId String           @db.Uuid @map("helper_id") // Denormalized untuk query cepat
+
+  revisionNumber  Int              @default(1)  @map("revision_number")
+  message         String?
+  status          SubmissionStatus @default(SUBMITTED)
+  revisionNote    String?          @map("revision_note") // Catatan requester jika minta revisi
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  task  Task       @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  files TaskFile[]
+
+  @@index([taskId])
+  @@map("submissions")
+}
+
+// ============================================================
+// CHAT & PESAN
+// ============================================================
+
+// Satu task = satu chat room
+// Chat baru bisa dibuat setelah ada TaskApplication yang ACCEPTED
+model Chat {
+  id            String @id @default(uuid()) @db.Uuid
+  taskId        String @unique @db.Uuid @map("task_id")
+  applicationId String @unique @db.Uuid @map("application_id") // Enforce: hanya ada setelah accepted
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  task        Task            @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  application TaskApplication @relation(fields: [applicationId], references: [id])
+  messages    Message[]
+
+  @@map("chats")
+}
+
+model Message {
+  id       String @id @default(uuid()) @db.Uuid
+  chatId   String @db.Uuid @map("chat_id")
+  senderId String @db.Uuid @map("sender_id")
+
+  content   String
+  status    MessageStatus @default(SENT)
+  createdAt DateTime      @default(now()) @map("created_at")
+
+  chat   Chat @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  sender User @relation(fields: [senderId], references: [id])
+
+  @@index([chatId, createdAt]) // Query pesan terbaru per chat
+  @@map("messages")
+}
+
+// ============================================================
+// REVIEW
+// ============================================================
+
+// Satu task = satu review (dari requester ke helper)
+// Bisa dikembangkan dua arah dengan menambah kolom reviewType
+model Review {
+  id          String @id @default(uuid()) @db.Uuid
+  taskId      String @unique @db.Uuid @map("task_id") // Satu review per task
+  reviewerId  String @db.Uuid @map("reviewer_id")
+  revieweeId  String @db.Uuid @map("reviewee_id")
+
+  rating  Int    // 1–5
+  comment String?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  task     Task @relation(fields: [taskId], references: [id])
+  reviewer User @relation("ReviewerReviews", fields: [reviewerId], references: [id])
+  reviewee User @relation("RevieweeReviews", fields: [revieweeId], references: [id])
+
+  @@index([revieweeId]) // Query semua review yang diterima seorang helper
+  @@map("reviews")
+}
+
+// ============================================================
+// NOTIFIKASI
+// ============================================================
+
+// Disimpan di DB sebagai fallback — Supabase Realtime push notif ke client
+model Notification {
+  id     String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid @map("user_id")
+
+  type    String  // e.g. "APPLICATION_RECEIVED", "TASK_APPROVED", "NEW_MESSAGE"
+  title   String
+  body    String?
+  payload Json?   // Data tambahan, e.g. { taskId, applicationId }
+  isRead  Boolean @default(false) @map("is_read")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
